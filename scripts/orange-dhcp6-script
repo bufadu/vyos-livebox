@@ -1,0 +1,40 @@
+#!/bin/bash
+# Script dhclient -6 (-sf) : pose le /64 délégué sur le LAN et relance radvd si le préfixe change.
+. /config/scripts/orange/orange.env
+STATE=/run/orange/lan6_${LAN_IF}
+log() { logger -t orange-dhcp6 "$*"; }
+
+lan_addr() {
+    /usr/bin/python3 -c '
+import ipaddress, sys
+n = ipaddress.ip_network(sys.argv[1], strict=False)
+sla, host = int(sys.argv[2]), int(sys.argv[3])
+if n.prefixlen > 64 or sla >= 2 ** (64 - n.prefixlen):
+    sys.exit("SLA hors du préfixe délégué")
+print(f"{n.network_address + (sla << 64) + host}/64")
+' "$1" "$LAN_SLA_ID" "$LAN_HOST_ID"
+}
+
+case "$reason" in
+    BOUND6|RENEW6|REBIND6|REBOOT6)
+        [ -n "$new_ip6_prefix" ] || exit 0
+        addr=$(lan_addr "$new_ip6_prefix") || exit 0
+        old=$(cat "$STATE" 2>/dev/null)
+        if [ -n "$old" ] && [ "$old" != "$addr" ]; then
+            ip -6 addr del "$old" dev "$LAN_IF" 2>/dev/null
+        fi
+        ip -6 addr replace "$addr" dev "$LAN_IF" \
+            valid_lft "${new_max_life:-forever}" preferred_lft "${new_preferred_life:-forever}"
+        echo "$addr" > "$STATE"
+        log "$reason préfixe $new_ip6_prefix -> $addr sur $LAN_IF"
+        [ "$old" != "$addr" ] && systemctl try-restart radvd.service
+        ;;
+    EXPIRE6|RELEASE6)
+        old=$(cat "$STATE" 2>/dev/null)
+        [ -n "$old" ] && ip -6 addr del "$old" dev "$LAN_IF" 2>/dev/null
+        rm -f "$STATE"
+        log "$reason : $old retiré de $LAN_IF"
+        systemctl try-restart radvd.service
+        ;;
+esac
+exit 0
